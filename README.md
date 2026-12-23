@@ -1,6 +1,6 @@
-# GitHub Enterprise Server (GHES) 架构、License 管理与多 Azure 订阅计费指南
+# GitHub Enterprise Server (GHES) 架构、License 管理、多 Azure 订阅计费与 EMU SSO 指南
 
-本文档梳理了 **GitHub Enterprise Server (GHES)** 的核心组件、高可用（HA）架构与部署实践、**License 管理与同步机制**，以及如何通过 **Cost Center** 将不同 Organization 关联到不同 **Azure Subscription** 进行分账计费。
+本文档梳理了 **GitHub Enterprise Server (GHES)** 的核心组件、高可用（HA）架构与部署实践、**License 管理与同步机制**、如何通过 **Cost Center** 将不同 Organization 关联到不同 **Azure Subscription** 进行分账计费，以及 **EMU（Enterprise Managed Users）关联 SSO（OIDC 与 SAML）** 的配置方法、差异与权限要求。
 
 ---
 
@@ -192,3 +192,64 @@ flowchart TB
 - [Controlling and tracking costs at scale](https://docs.github.com/en/enterprise-cloud@latest/billing/tutorials/control-costs-at-scale)
 - [Cost center allocation for different products](https://docs.github.com/en/enterprise-cloud@latest/billing/reference/cost-center-allocation)
 - [Connecting an Azure subscription](https://docs.github.com/en/enterprise-cloud@latest/billing/how-tos/set-up-payment/connect-azure-sub)
+
+---
+
+## 4. EMU（Enterprise Managed Users）关联 SSO：OIDC vs SAML
+
+在 **GitHub Enterprise Cloud with Enterprise Managed Users (EMU)** 中，所有企业成员的账号生命周期与身份认证均由外部 IdP 统一管理。EMU 支持 **OIDC** 和 **SAML 2.0** 两种 SSO 协议（配置完 SSO 后，再启用 **SCIM** 进行用户与安全组同步）。
+
+### 4.1 OIDC 与 SAML 核心差异对比
+
+| 对比维度 | OIDC（OpenID Connect） | SAML 2.0 |
+| --- | --- | --- |
+| **支持的 IdP** | **仅支持 Microsoft Entra ID** | 支持 Entra ID、Okta、PingFederate 及任意符合 SAML 2.0 标准的 IdP |
+| **条件访问策略（CAP）** | **原生支持 Entra ID Conditional Access Policy (CAP)**，可对 Web UI、IP 变更以及每次 PAT / SSH Key 认证校验 IP 条件 | **不支持** GitHub 侧实时校验 Entra ID CAP |
+| **单 Entra 租户关联 Enterprise 数量** | **仅支持 1 个** EMU Enterprise（多 Enterprise 场景必须改用 SAML） | **支持关联多个** EMU Enterprise |
+| **证书与配置维护** | 一键跳转授权安装，**证书由 GitHub 与 Entra ID 自动托管**，无需手动轮换 | 需在 IdP 侧创建应用并手动将 Sign-on URL、Issuer、PEM 公钥证书填入 GitHub，证书过期前需手动更新 |
+| **登录发起方式** | 仅支持 SP-initiated（**不支持 IdP-initiated**） | 支持 SP-initiated 与 IdP-initiated |
+| **自定义 Claims / 属性** | 不支持 | 支持按 SAML 规范配置属性映射 |
+| **会话有效期控制** | 通过 Entra ID ID Token Lifetime Policy 控制（默认 1 小时） | 由 IdP SAML 会话及 GitHub SAML 会话策略控制 |
+| **平滑迁移** | — | 已有 SAML EMU 可按官方路径平滑迁移至 OIDC（仅 Entra ID） |
+
+> **选型建议**：使用 **Microsoft Entra ID** 且**单租户只对接 1 个 EMU Enterprise**、并希望使用 **Conditional Access Policy (CAP)** 与免证书维护时，优先选 **OIDC**；若使用 Okta / PingFederate / 其他 IdP，或**同一 Entra ID 租户需对接多个 EMU Enterprise**，则选择 **SAML**。
+
+### 4.2 所需权限要求
+
+| 侧别 | OIDC 所需权限 | SAML 所需权限 |
+| --- | --- | --- |
+| **GitHub 侧** | 必须使用 EMU 企业专属的 **Setup User（`@SHORT-CODE_admin`）** 登录配置 | 必须使用 EMU 企业专属的 **Setup User（`@SHORT-CODE_admin`）** 登录配置（启用后，SAML 证书更新可由任意 Enterprise Owner 操作） |
+| **IdP 侧（Microsoft Entra ID）** | **Global Administrator（全局管理员）**（用于在跳转授权时代表整个组织 Consent 并安装 `GitHub Enterprise Managed User (OIDC)` 应用） | 租户应用管理权限（**Cloud Application Administrator**、**Application Administrator** 或 **Global Administrator**），用于从企业应用库添加并配置 `GitHub Enterprise Managed User` 应用及分配测试用户 |
+
+### 4.3 配置方法简述
+
+#### 方式 A：配置 OIDC（仅 Microsoft Entra ID）
+1. 使用 Setup User（`@SHORT-CODE_admin`）登录 GitHub，进入 Enterprise 页面。
+2. 顶部点击 **Identity provider** → **Single sign-on configuration**。
+3. 在 **OIDC single sign-on** 下勾选 **Enable OIDC configuration**，点击 **Save**。
+4. 页面自动跳转至 Entra ID，使用 **Global Administrator** 账号登录，勾选 **Consent on behalf of your organization** 并点击 **Accept** 完成应用安装。
+5. 返回 GitHub 后，务必下载/保存 **Recovery codes**（防止 IdP 故障时锁死企业），然后点击 **Enable OIDC Authentication**。
+6. 继续按指引配置 **SCIM Provisioning** 以同步用户与安全组。
+
+#### 方式 B：配置 SAML 2.0（Entra ID / Okta / PingFederate / 通用 SAML 2.0）
+1. **配置 IdP 侧**：
+   - 在 IdP 中添加对应的 **GitHub Enterprise Managed User** 应用（如 Entra ID Marketplace 应用），按教程配置 SAML 2.0，并**至少分配 1 个测试用户**。
+   - 记录 3 项关键信息：**IdP Sign-On URL（Login URL）**、**IdP Identifier URL（Issuer）**、**PEM 格式公钥签名证书（Public certificate）**。
+2. **配置 GitHub 侧**：
+   - 使用 Setup User（`@SHORT-CODE_admin`）登录 GitHub → Enterprise → **Identity provider** → **Single sign-on configuration** → 点击 **Add SAML configuration**。
+   - 填入 **Sign on URL**、**Issuer**、**Public Certificate**，并选择与 IdP 一致的 **Signature Method** 和 **Digest Method**。
+   - 点击 **Test SAML configuration**（通过 SP-initiated 测试后才可保存）→ 点击 **Save SAML settings**。
+   - 下载并妥善保存 **Recovery codes**。
+3. **启用 SCIM**：配置 **SCIM Provisioning**，将 IdP 用户与安全组同步至 GitHub EMU（组映射到 Organization Team / Enterprise Team）。
+
+### 4.4 官方参考文档
+
+- [About Enterprise Managed Users](https://docs.github.com/en/enterprise-cloud@latest/admin/concepts/identity-and-access-management/enterprise-managed-users)
+- [Configuring OIDC for Enterprise Managed Users](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/configuring-authentication-for-enterprise-managed-users/configuring-oidc-for-enterprise-managed-users)
+- [Configuring SAML single sign-on for Enterprise Managed Users](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/configuring-authentication-for-enterprise-managed-users/configuring-saml-single-sign-on-for-enterprise-managed-users)
+- [About support for your IdP's Conditional Access Policy (CAP)](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/configuring-authentication-for-enterprise-managed-users/about-support-for-your-idps-conditional-access-policy)
+- [Migrating from SAML to OIDC](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/reconfiguring-iam-for-enterprise-managed-users/migrating-from-saml-to-oidc)
+- [Configuring SCIM provisioning for Enterprise Managed Users](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/provisioning-user-accounts-with-scim/configuring-scim-provisioning-for-users)
+- [Managing team memberships with identity provider groups](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/provisioning-user-accounts-with-scim/managing-team-memberships-with-identity-provider-groups)
+- [Microsoft Learn: Configure GitHub Enterprise Managed User (SAML) with Entra ID](https://learn.microsoft.com/en-us/entra/identity/saas-apps/github-enterprise-managed-user-tutorial)
+
